@@ -16,6 +16,7 @@ const state = {
   deck: [], used: new Set(), scores: [], turn: 0, round: 1, view: "setup", play: null
 };
 let interval;
+let importBusy = false;
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
 })[c]);
@@ -50,7 +51,7 @@ function enrolled() {
 }
 
 function addNames(values) {
-  const names = values.map((value) => String(value ?? "").trim().replace(/\s+/g, " "))
+  const names = values.map((value) => String(value ?? "").normalize("NFC").trim().replace(/\s+/g, " "))
     .filter((name) => name && name.length <= 70 && !/^(?:vorname|vornamen|name|namen)$/i.test(name));
   const distinct = new Set(state.people.map((person) => person.name.toLocaleLowerCase("de")));
   let added = 0;
@@ -95,15 +96,17 @@ function renderSetup() {
   app.innerHTML = `<section class="setup stack">
     <div><h1>Teams aufstellen</h1><p class="muted">${escapeHtml(quizEdition.title)}</p></div>
     <section class="panel stack">
+      <div id="name-drop" class="name-drop">
+        <p><strong>Namensdatei hierher ziehen</strong></p>
+        <p class="muted">Excel (.xlsx), CSV oder TXT</p>
+        <button type="button" class="primary" data-action="pick-names" aria-describedby="name-notice"${disabled(importBusy)}>Datei auswählen</button>
+        <input type="file" id="import" accept=".xlsx,.csv,.txt" hidden>
+      </div>
+      <p id="name-notice" role="status">${escapeHtml(state.nameNotice)}</p>
       <form id="add-form" class="inline">
         <label>Namen eingeben oder einfügen<textarea name="names" rows="2" placeholder="Ein Vorname pro Zeile"></textarea></label>
         <button class="primary">Hinzufügen</button>
       </form>
-      <div class="stack">
-        <label for="import">Namensliste importieren (.txt, .csv, .xlsx)</label>
-        <input id="import" type="file" aria-describedby="name-notice">
-        <p id="name-notice" role="status">${escapeHtml(state.nameNotice)}</p>
-      </div>
     </section>
     <section class="panel stack">
       <div class="settings">
@@ -436,6 +439,9 @@ document.addEventListener("click", (event) => {
   const index = Number(first);
   const play = state.play;
   switch (action) {
+    case "pick-names":
+      document.querySelector("#import").click();
+      return;
     case "assign":
       shuffle(enrolled()).forEach((person, i) => { person.team = i % state.count; });
       state.teams.forEach((team) => { team.captain = null; });
@@ -510,7 +516,11 @@ document.addEventListener("change", (event) => {
     state.size = Number(target.value);
     return;
   }
-  if (target.id === "import") return importNames(target);
+  if (target.id === "import") {
+    const file = target.files[0];
+    target.value = "";
+    return importNames(file);
+  }
   if (target.dataset.team !== undefined) {
     document.querySelectorAll("select[data-person]").forEach((select) => {
       select.options[Number(target.dataset.team) + 1].textContent = target.value;
@@ -531,6 +541,65 @@ document.addEventListener("submit", (event) => {
   state.nameNotice = added ? `${added} Namen hinzugefügt. ${enrolled().length} spielen mit.` : "Keine neuen Namen gefunden.";
   renderSetup();
 });
+
+function parseDelimited(text, separator) {
+  const rows = [];
+  let row = [], cell = "", quoted = false;
+  const endRow = () => { rows.push([...row, cell]); row = []; cell = ""; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' && quoted && text[i + 1] === '"') { cell += '"'; i++; }
+    else if (c === '"' && (quoted || cell === "")) quoted = !quoted;
+    else if (!quoted && c === separator) { row.push(cell); cell = ""; }
+    else if (!quoted && (c === "\n" || c === "\r")) {
+      endRow();
+      if (c === "\r" && text[i + 1] === "\n") i++;
+    } else cell += c;
+  }
+  if (row.length || cell) endRow();
+  return rows;
+}
+
+const firstHeaders = new Set(["vorname", "vornamen", "firstname", "givenname"]);
+const lastHeaders = new Set(["nachname", "familienname", "lastname", "surname"]);
+const fullHeaders = new Set(["name", "namen", "vollständigername", "vollername", "fullname", "schülername", "schülernamen", "schüler", "schülerin", "vorundnachname", "vornamenachname", "vornameundnachname"]);
+function namesFromRows(rows) {
+  const populated = rows.filter((row) => row.some((v) => v?.trim()));
+  const fields = populated.slice(0, 8).map((row) => row.map((v) =>
+    (v || "").toLocaleLowerCase("de").replace(/[^\p{L}]/gu, "")
+  ));
+  const headerIndex = fields.findIndex((row) => row.some((v) => firstHeaders.has(v) || lastHeaders.has(v) || fullHeaders.has(v)));
+  if (headerIndex >= 0) {
+    const head = fields[headerIndex];
+    const first = head.findIndex((v) => firstHeaders.has(v));
+    const last = head.findIndex((v) => lastHeaders.has(v));
+    const full = head.findIndex((v) => fullHeaders.has(v));
+    return populated.slice(headerIndex + 1).map((row) => {
+      if (first >= 0) return [row[first], row[last >= 0 ? last : full]].filter(Boolean).join(" ");
+      return row[full >= 0 ? full : last] || "";
+    });
+  }
+  return populated.map((row) => {
+    const cells = row.filter((v) => v?.trim());
+    const looksLikeName = (v) => /\p{L}/u.test(v) && !/[\d@]/.test(v);
+    if (cells.length === 2 && cells.every(looksLikeName)) return cells.join(" ");
+    return cells.find(looksLikeName) || "";
+  });
+}
+
+async function textRows(file, extension) {
+  const bytes = await file.arrayBuffer();
+  const utf16 = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 2));
+  const encoding = utf16[0] === 255 && utf16[1] === 254 ? "utf-16le" :
+    utf16[0] === 254 && utf16[1] === 255 ? "utf-16be" : "utf-8";
+  let text;
+  try { text = new TextDecoder(encoding, {fatal:true}).decode(bytes); }
+  catch { text = new TextDecoder("windows-1252").decode(bytes); }
+  const choices = extension === "csv" ? [";", "\t", ","] : ["\t", ";"];
+  const candidates = choices.map((separator) => parseDelimited(text, separator));
+  return candidates.reduce((best, rows) => rows.filter((row) => row.length > 1).length >
+    best.filter((row) => row.length > 1).length ? rows : best);
+}
 
 function zipText(zip, path) {
   const entry = zip.file(path);
@@ -607,65 +676,64 @@ async function excelRows(file) {
   });
 }
 
-function csvCells(line, separator) {
-  let quoted = false;
-  let value = "";
-  const cells = [];
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-    if (char === '"' && quoted && line[i + 1] === '"') {
-      value += char;
-      i++;
-    } else if (char === '"') quoted = !quoted;
-    else if (char === separator && !quoted) {
-      cells.push(value.trim());
-      value = "";
-    } else value += char;
-  }
-  return [...cells, value.trim()];
-}
-
 function showNameNotice(message) {
   state.nameNotice = message;
-  document.querySelector("#name-notice").textContent = message;
+  const notice = document.querySelector("#name-notice");
+  if (notice) notice.textContent = message;
 }
 
-async function importNames(input) {
-  const file = input.files[0];
-  if (!file) return;
-  const extension = file.name.trim().split(".").at(-1).toLowerCase();
-  if (file.size > 4000000 || !["xlsx", "csv", "txt"].includes(extension)) {
-    input.value = "";
-    return showNameNotice(file.size > 4000000 ? "Wähle eine Namensliste mit höchstens 4 MB." : "Bitte wähle eine Namensliste im Format TXT, CSV oder XLSX.");
+async function importNames(file) {
+  if (!file || importBusy) return;
+  const extension = file.name.trim().toLowerCase().split(".").pop();
+  if (!["xlsx", "csv", "txt"].includes(extension)) {
+    return showNameNotice("Bitte wähle eine .xlsx-, .csv- oder .txt-Datei.");
   }
-  input.disabled = true;
-  showNameNotice("Namensliste wird eingelesen …");
+  if (file.size > 4000000) return showNameNotice("Wähle eine Namensliste mit höchstens 4 MB.");
+
+  importBusy = true;
+  document.querySelector('[data-action="pick-names"]').disabled = true;
+  showNameNotice("Die Namensliste wird eingelesen …");
   try {
-    let rows;
-    if (extension === "xlsx") rows = await excelRows(file);
-    else {
-      const lines = (await file.text()).replace(/^\uFEFF/, "").split(/\r\n|\r|\n/).filter((line) => line.trim());
-      const separator = lines[0]?.includes(";") ? ";" : lines[0]?.includes("\t") ? "\t" : ",";
-      rows = extension === "txt" ? lines.map((line) => [line]) : lines.map((line) => csvCells(line, separator));
-    }
+    const rows = await (extension === "xlsx" ? excelRows(file) : textRows(file, extension));
     if (state.view !== "setup") return;
-    const populated = rows.filter((row) => row.some((value) => String(value ?? "").trim()));
-    const header = populated[0]?.findIndex((value) => /^(?:vorname|vornamen|name|namen)$/i.test(String(value).trim()));
-    const column = header >= 0 ? header : populated[0]?.findIndex((value) => String(value ?? "").trim()) ?? 0;
-    const names = (header >= 0 ? populated.slice(1) : populated).map((row) => row[column]);
+    const names = namesFromRows(rows);
     const added = addNames(names);
-    state.nameNotice = added ? `${added} Namen importiert. ${enrolled().length} spielen mit.` :
-      names.some((name) => String(name ?? "").trim()) ? "Keine neuen Namen importiert. Prüfe, ob sie bereits in der Liste stehen." :
-      "Die Datei enthält keine Namen. Verwende einen Namen pro Zeile.";
-    renderSetup();
-    document.querySelector("#import").focus({ preventScroll: true });
+    showNameNotice(added ? `${added} Namen importiert. ${enrolled().length} spielen mit.` :
+      names.some(Boolean) ? "Keine neuen Namen gefunden. Prüfe, ob sie bereits in der Liste stehen." :
+      "In der Datei wurden keine Namen gefunden.");
   } catch (error) {
-    if (state.view === "setup") showNameNotice(error.message || "Die Datei konnte nicht gelesen werden.");
+    if (state.view === "setup") {
+      showNameNotice(error instanceof Error && /^(Die Excel-|In der Excel-|Der Excel-)/.test(error.message) ?
+        error.message : "Die Datei konnte nicht gelesen werden. Prüfe das Dateiformat.");
+    }
   } finally {
-    input.disabled = false;
-    input.value = "";
+    importBusy = false;
+    if (state.view === "setup") {
+      renderSetup();
+      document.querySelector('[data-action="pick-names"]').focus({ preventScroll: true });
+    }
   }
 }
+
+app.addEventListener("dragover", (event) => {
+  const drop = event.target.closest("#name-drop");
+  if (!drop) return;
+  event.preventDefault();
+  drop.classList.add("name-drop-over");
+});
+
+app.addEventListener("dragleave", (event) => {
+  const drop = event.target.closest("#name-drop");
+  if (drop && !drop.contains(event.relatedTarget)) drop.classList.remove("name-drop-over");
+});
+
+app.addEventListener("drop", (event) => {
+  const drop = event.target.closest("#name-drop");
+  if (!drop) return;
+  event.preventDefault();
+  drop.classList.remove("name-drop-over");
+  importNames(event.dataTransfer.files[0]);
+});
 
 resetTeams();
 renderSetup();
