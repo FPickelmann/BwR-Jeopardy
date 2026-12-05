@@ -38,3 +38,8 @@ dialog{color:var(--text);width:min(780px,calc(100% - 24px));border:2px solid #67
 @media(max-width:850px){.board-layout,.question-grid{grid-template-columns:1fr}.timer-panel{grid-template-columns:100px 1fr;align-items:center}.score .entry{padding:7px}.score{gap:7px}}
 @media(max-width:570px){.settings,.answers,.case-grid{grid-template-columns:1fr}.board{gap:7px}.category{min-height:100px;font-size:.73rem;border-radius:10px}.category .symbol{font-size:1.8rem}.booking{gap:4px}.question-bar .turn{margin-left:0}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important}.confetti{display:none}}
+
+.name-drop{padding:18px;border:2px dashed #829bd4;border-radius:14px;background:#121e3b;text-align:center}
+.name-drop p+p{margin:3px 0 9px}
+.name-drop-over{border-color:var(--gold);background:#253460}
+#name-notice:empty{display:none}
