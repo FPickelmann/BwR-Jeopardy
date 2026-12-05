@@ -12,7 +12,7 @@ const seasonal = [
   ["🎅 Wichtel", "❄️ Schneeflocken", "🦌 Rentiere", "⭐ Sterne", "🎄 Tannen", "🔔 Glocken", "🛷 Schlitten", "🕯️ Kerzen"]
 ];
 const state = {
-  people: [], nextId: 1, teams: [], count: 4, mode: "season", size: 3, notice: "",
+  people: [], nextId: 1, teams: [], count: 4, mode: "season", size: 3, notice: "", nameNotice: "",
   deck: [], used: new Set(), scores: [], turn: 0, round: 1, view: "setup", play: null
 };
 let interval;
@@ -61,7 +61,7 @@ function addNames(values) {
     distinct.add(key);
     added++;
   }
-  state.notice = added ? `${added} Namen hinzugefügt.` : "Keine neuen Namen gefunden.";
+  return added;
 }
 
 function clearCaptain(person) {
@@ -99,7 +99,11 @@ function renderSetup() {
         <label>Namen eingeben oder einfügen<textarea name="names" rows="2" placeholder="Ein Vorname pro Zeile"></textarea></label>
         <button class="primary">Hinzufügen</button>
       </form>
-      <label>Namensliste importieren<input id="import" type="file" accept=".xlsx,.csv,.txt"></label>
+      <div class="stack">
+        <label for="import">Namensliste importieren (.txt, .csv, .xlsx)</label>
+        <input id="import" type="file" aria-describedby="name-notice">
+        <p id="name-notice" role="status">${escapeHtml(state.nameNotice)}</p>
+      </div>
     </section>
     <section class="panel stack">
       <div class="settings">
@@ -523,7 +527,8 @@ document.addEventListener("change", (event) => {
 document.addEventListener("submit", (event) => {
   if (event.target.id !== "add-form") return;
   event.preventDefault();
-  addNames(event.target.elements.names.value.split(/[\r\n;,]+/));
+  const added = addNames(event.target.elements.names.value.split(/[\r\n;,]+/));
+  state.nameNotice = added ? `${added} Namen hinzugefügt. ${enrolled().length} spielen mit.` : "Keine neuen Namen gefunden.";
   renderSetup();
 });
 
@@ -620,21 +625,26 @@ function csvCells(line, separator) {
   return [...cells, value.trim()];
 }
 
+function showNameNotice(message) {
+  state.nameNotice = message;
+  document.querySelector("#name-notice").textContent = message;
+}
+
 async function importNames(input) {
   const file = input.files[0];
   if (!file) return;
-  if (file.size > 4000000) {
+  const extension = file.name.trim().split(".").at(-1).toLowerCase();
+  if (file.size > 4000000 || !["xlsx", "csv", "txt"].includes(extension)) {
     input.value = "";
-    return showSetupNotice("Wähle eine Namensliste mit höchstens 4 MB.");
+    return showNameNotice(file.size > 4000000 ? "Wähle eine Namensliste mit höchstens 4 MB." : "Bitte wähle eine Namensliste im Format TXT, CSV oder XLSX.");
   }
-  const extension = file.name.split(".").at(-1).toLowerCase();
-  if (!["xlsx", "csv", "txt"].includes(extension)) return showSetupNotice("Bitte verwende XLSX, CSV oder TXT.");
   input.disabled = true;
+  showNameNotice("Namensliste wird eingelesen …");
   try {
     let rows;
     if (extension === "xlsx") rows = await excelRows(file);
     else {
-      const lines = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/).filter((line) => line.trim());
+      const lines = (await file.text()).replace(/^\uFEFF/, "").split(/\r\n|\r|\n/).filter((line) => line.trim());
       const separator = lines[0]?.includes(";") ? ";" : lines[0]?.includes("\t") ? "\t" : ",";
       rows = extension === "txt" ? lines.map((line) => [line]) : lines.map((line) => csvCells(line, separator));
     }
@@ -642,10 +652,15 @@ async function importNames(input) {
     const populated = rows.filter((row) => row.some((value) => String(value ?? "").trim()));
     const header = populated[0]?.findIndex((value) => /^(?:vorname|vornamen|name|namen)$/i.test(String(value).trim()));
     const column = header >= 0 ? header : populated[0]?.findIndex((value) => String(value ?? "").trim()) ?? 0;
-    addNames((header >= 0 ? populated.slice(1) : populated).map((row) => row[column]));
+    const names = (header >= 0 ? populated.slice(1) : populated).map((row) => row[column]);
+    const added = addNames(names);
+    state.nameNotice = added ? `${added} Namen importiert. ${enrolled().length} spielen mit.` :
+      names.some((name) => String(name ?? "").trim()) ? "Keine neuen Namen importiert. Prüfe, ob sie bereits in der Liste stehen." :
+      "Die Datei enthält keine Namen. Verwende einen Namen pro Zeile.";
     renderSetup();
+    document.querySelector("#import").focus({ preventScroll: true });
   } catch (error) {
-    if (state.view === "setup") showSetupNotice(error.message || "Die Datei konnte nicht gelesen werden.");
+    if (state.view === "setup") showNameNotice(error.message || "Die Datei konnte nicht gelesen werden.");
   } finally {
     input.disabled = false;
     input.value = "";
